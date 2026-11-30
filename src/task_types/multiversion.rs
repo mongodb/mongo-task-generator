@@ -128,18 +128,18 @@ impl MultiversionService for MultiversionServiceImpl {
         multiversion_generate_tasks: Option<Vec<MultiversionGenerateTaskConfig>>,
         last_versions_expansion: Option<String>,
     ) -> Option<Vec<MultiversionGenerateTaskConfig>> {
+        // BF-47402 diagnostic: log the inputs before they are consumed, then the effective
+        // filter set and every candidate's decision. Temporary instrumentation.
+        eprintln!(
+            "BF47402-FILTER: expansion={:?} config_last_versions={:?}",
+            last_versions_expansion, self.multiversion_config.last_versions
+        );
         let last_versions: Vec<String> = last_versions_expansion
             .unwrap_or_else(|| self.multiversion_config.last_versions.join(","))
             .split(',')
             .map(|s| s.to_string())
             .collect();
-        // BF-47402 diagnostic: log the effective filter set and the decision for every
-        // candidate, so the version_gen task log shows exactly why an entry survives or is
-        // dropped. Temporary instrumentation.
-        eprintln!(
-            "BF47402-FILTER: expansion={:?} config_last_versions={:?} effective={:?}",
-            last_versions_expansion, self.multiversion_config.last_versions, last_versions
-        );
+        eprintln!("BF47402-FILTER: effective={:?}", last_versions);
         let mut kept = Vec::new();
         for task_config in multiversion_generate_tasks? {
             let allowed = last_versions.contains(&task_config.old_version);
