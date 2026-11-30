@@ -246,6 +246,39 @@ mod tests {
     }
 
     #[test]
+    fn test_multiversion_generate_tasks_last_patch_dropped_without_override() {
+        // Regression guard for BF-47402: last_patch is only generated when the filter set
+        // contains it (a variant-level `last_versions` override, or the global default once
+        // the series has a published release). With neither, it must be dropped exactly like
+        // any other old version, and must not be admitted specially.
+        let multiversion_generate_tasks = vec![
+            MultiversionGenerateTaskConfig {
+                suite_name: "suite_last_lts".to_string(),
+                old_version: "last_lts".to_string(),
+                bazel_target: None,
+            },
+            MultiversionGenerateTaskConfig {
+                suite_name: "suite_last_patch".to_string(),
+                old_version: "last_patch".to_string(),
+                bazel_target: None,
+            },
+        ];
+        let multiversion_service = MultiversionServiceImpl {
+            multiversion_config: MultiversionConfig {
+                last_versions: vec!["last_lts".to_string(), "last_continuous".to_string()],
+                requires_fcv_tag: "requires_fcv_71".to_string(),
+                requires_fcv_tag_lts: Some("requires_fcv_71".to_string()),
+                requires_fcv_tag_continuous: Some("requires_fcv_71".to_string()),
+            },
+        };
+        let filtered = multiversion_service
+            .filter_multiversion_generate_tasks(Some(multiversion_generate_tasks), None)
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].old_version, "last_lts");
+    }
+
+    #[test]
     fn test_exclude_tags_for_last_patch_uses_default_fcv_tag() {
         let multiversion_service = MultiversionServiceImpl {
             multiversion_config: MultiversionConfig {
