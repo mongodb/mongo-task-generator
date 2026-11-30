@@ -58,6 +58,12 @@ pub trait MultiversionService: Sync + Send {
         multiversion_generate_tasks: Option<Vec<MultiversionGenerateTaskConfig>>,
         last_versions_expansion: Option<String>,
     ) -> Option<Vec<MultiversionGenerateTaskConfig>>;
+
+    /// Compute the effective set of old-versions a build variant may run.
+    ///
+    /// The variant-level `last_versions` expansion, when present, replaces the global
+    /// default list from `multiversion-config`.
+    fn effective_last_versions(&self, last_versions_expansion: Option<String>) -> Vec<String>;
 }
 
 /// Implementation of Multiversion service.
@@ -128,17 +134,21 @@ impl MultiversionService for MultiversionServiceImpl {
         multiversion_generate_tasks: Option<Vec<MultiversionGenerateTaskConfig>>,
         last_versions_expansion: Option<String>,
     ) -> Option<Vec<MultiversionGenerateTaskConfig>> {
-        let last_versions: Vec<String> = last_versions_expansion
-            .unwrap_or_else(|| self.multiversion_config.last_versions.join(","))
-            .split(',')
-            .map(|s| s.to_string())
-            .collect();
+        let last_versions = self.effective_last_versions(last_versions_expansion);
         Some(
             multiversion_generate_tasks?
                 .into_iter()
                 .filter(|task_config| last_versions.contains(&task_config.old_version))
                 .collect(),
         )
+    }
+
+    fn effective_last_versions(&self, last_versions_expansion: Option<String>) -> Vec<String> {
+        last_versions_expansion
+            .unwrap_or_else(|| self.multiversion_config.last_versions.join(","))
+            .split(',')
+            .map(|s| s.to_string())
+            .collect()
     }
 }
 
