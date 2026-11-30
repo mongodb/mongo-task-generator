@@ -566,6 +566,15 @@ impl MultiversionConfig {
         run_command(&cmd).unwrap();
         let multiversion_config_output =
             std::fs::read_to_string(file_name).expect("Multiversion config file not found.");
+        // BF-47402 diagnostic: record the exact resmoke command and the config file content
+        // this process parses.
+        eprintln!(
+            "BF47402-CONFIG: cmd={:?} cwd={:?} file={}>{:?}<",
+            cmd.join(" "),
+            std::env::current_dir(),
+            file_name,
+            multiversion_config_output
+        );
         let multiversion_config: Result<MultiversionConfig, serde_yaml::Error> =
             serde_yaml::from_str(&multiversion_config_output);
         if multiversion_config.is_err() {

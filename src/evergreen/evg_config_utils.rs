@@ -411,6 +411,18 @@ impl EvgConfigUtils for EvgConfigUtilsImpl {
         if let Some(multiversion_task_map) =
             get_func_vars_by_name(task, INITIALIZE_MULTIVERSION_TASKS)
         {
+            // BF-47402 diagnostic: raw func vars before filtering.
+            let vars_rendered: Vec<String> = multiversion_task_map
+                .iter()
+                .map(|(key, value)| match value {
+                    ParamValue::String(rendered) => format!("{}={}", key, rendered),
+                    _ => format!("{}=<non-string>", key),
+                })
+                .collect();
+            eprintln!(
+                "BF47402-TASKVARS: task={} vars={:?}",
+                task.name, vars_rendered
+            );
             let mut multiversion_generate_tasks = vec![];
             for (suite, old_version) in multiversion_task_map {
                 let (suite_name, bazel_target) = if is_bazel_suite(suite) {

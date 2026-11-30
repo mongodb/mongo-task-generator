@@ -638,6 +638,16 @@ impl GenResmokeTaskServiceImpl {
         num_sub_tasks_limit: Option<usize>,
     ) -> Result<Vec<SubSuite>> {
         let mut mv_sub_suites = vec![];
+        // BF-47402 diagnostic: log which entries this task iterates, per build variant.
+        eprintln!(
+            "BF47402-MVTASKS: task={} variant={} entries={:?}",
+            params.task_name,
+            build_variant.name,
+            params
+                .multiversion_generate_tasks
+                .as_ref()
+                .map(|tasks| tasks.iter().map(|t| format!("{}:{}", t.suite_name, t.old_version)).collect::<Vec<_>>())
+        );
         for multiversion_task in params.multiversion_generate_tasks.as_ref().unwrap() {
             let mut params_for_multiversion = params.clone();
             params_for_multiversion.bazel_target = multiversion_task.bazel_target.clone();
@@ -801,6 +811,11 @@ impl GenResmokeTaskService for GenResmokeTaskServiceImpl {
     ) -> Result<Box<dyn GeneratedSuite>> {
         // When `max_sub_tasks` is set, limit the number of sub-tasks generated for this task:
         // fewer sub-suites are produced so all tests still land in the kept suite files.
+        // BF-47402 diagnostic: log which generation path is taken for each task/variant.
+        eprintln!(
+            "BF47402-PATH: task={} variant={} require_multiversion_generate_tasks={}",
+            params.task_name, build_variant.name, params.require_multiversion_generate_tasks
+        );
         let sub_suites = if params.require_multiversion_generate_tasks {
             self.create_multiversion_tasks(params, build_variant, self.max_sub_tasks)
                 .await?
