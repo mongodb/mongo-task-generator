@@ -87,22 +87,17 @@ pub trait GeneratedSuite: Sync + Send {
     }
 
     fn is_multiversion(&self) -> bool {
-        self.sub_tasks()
-            .iter()
-            .any(is_multiversion_sub_task)
+        self.sub_tasks().iter().any(is_multiversion_sub_task)
     }
 
     /// Build a shrub display task containing only the sub-tasks that satisfy `keep`.
-    fn build_display_task_filtered(
-        &self,
-        keep: &dyn Fn(&GeneratedSubTask) -> bool,
-    ) -> DisplayTask {
+    fn build_display_task_filtered(&self, keep: &dyn Fn(&GeneratedSubTask) -> bool) -> DisplayTask {
         DisplayTask {
             name: self.display_name(),
             execution_tasks: self
                 .sub_tasks()
                 .iter()
-                .filter(|sub_task| keep(*sub_task))
+                .filter(|sub_task| keep(sub_task))
                 .map(|s| s.evg_task.name.to_string())
                 .collect(),
         }
@@ -117,7 +112,7 @@ pub trait GeneratedSuite: Sync + Send {
     ) -> Vec<TaskRef> {
         self.sub_tasks()
             .iter()
-            .filter(|sub_task| keep(*sub_task))
+            .filter(|sub_task| keep(sub_task))
             .map(|sub_task| {
                 let mut large_distro = None;
                 if sub_task.use_large_distro || sub_task.use_xlarge_distro {

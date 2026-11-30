@@ -43,7 +43,9 @@ use shrub_rs::models::{
 use task_types::{
     burn_in_tests::{BurnInService, BurnInServiceImpl},
     fuzzer_tasks::{GenFuzzerService, GenFuzzerServiceImpl},
-    generated_suite::{is_multiversion_sub_task, multiversion_old_version, GeneratedSubTask, GeneratedSuite},
+    generated_suite::{
+        is_multiversion_sub_task, multiversion_old_version, GeneratedSubTask, GeneratedSuite,
+    },
     multiversion::MultiversionServiceImpl,
     resmoke_config_writer::{ResmokeConfigActor, ResmokeConfigActorService},
     resmoke_tasks::{GenResmokeConfig, GenResmokeTaskService, GenResmokeTaskServiceImpl},
@@ -925,8 +927,9 @@ impl GenerateTasksService for GenerateTasksServiceImpl {
                 if allowed_multiversion_versions.is_empty() {
                     return true;
                 }
-                multiversion_old_version(sub_task)
-                    .map_or(true, |version| allowed_multiversion_versions.contains(&version))
+                multiversion_old_version(sub_task).map_or(true, |version| {
+                    allowed_multiversion_versions.contains(&version)
+                })
             };
             for task in &build_variant.tasks {
                 if task.name == BURN_IN_TAGS {
@@ -999,11 +1002,13 @@ impl GenerateTasksService for GenerateTasksServiceImpl {
                         includes_multiversion_tasks = true;
                     }
 
-                    gen_config.gen_task_specs.extend(generated_task.build_task_ref_filtered(
-                        large_distro,
-                        task_ref_dependencies,
-                        &keep_sub_task,
-                    ));
+                    gen_config
+                        .gen_task_specs
+                        .extend(generated_task.build_task_ref_filtered(
+                            large_distro,
+                            task_ref_dependencies,
+                            &keep_sub_task,
+                        ));
                 }
             }
 
