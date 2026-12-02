@@ -1,4 +1,7 @@
 # Changelog
+## 3.11.3 - 2026-12-01
+* Attach multiversion sub-tasks per build variant: a variant-level `last_versions` override no longer leaks sub-tasks to other variants that share the same gen task.
+
 ## 3.11.2 - 2026-11-24
 * Avoid checking each test file again during task generation; discovery already filters out missing files.
 
