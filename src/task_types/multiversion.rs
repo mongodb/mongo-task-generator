@@ -58,6 +58,12 @@ pub trait MultiversionService: Sync + Send {
         multiversion_generate_tasks: Option<Vec<MultiversionGenerateTaskConfig>>,
         last_versions_expansion: Option<String>,
     ) -> Option<Vec<MultiversionGenerateTaskConfig>>;
+
+    /// Compute the effective set of old-versions a build variant may run.
+    ///
+    /// The variant-level `last_versions` expansion, when present, replaces the global
+    /// default list from `multiversion-config`.
+    fn effective_last_versions(&self, last_versions_expansion: Option<String>) -> Vec<String>;
 }
 
 /// Implementation of Multiversion service.
@@ -128,17 +134,21 @@ impl MultiversionService for MultiversionServiceImpl {
         multiversion_generate_tasks: Option<Vec<MultiversionGenerateTaskConfig>>,
         last_versions_expansion: Option<String>,
     ) -> Option<Vec<MultiversionGenerateTaskConfig>> {
-        let last_versions: Vec<String> = last_versions_expansion
-            .unwrap_or_else(|| self.multiversion_config.last_versions.join(","))
-            .split(',')
-            .map(|s| s.to_string())
-            .collect();
+        let last_versions = self.effective_last_versions(last_versions_expansion);
         Some(
             multiversion_generate_tasks?
                 .into_iter()
                 .filter(|task_config| last_versions.contains(&task_config.old_version))
                 .collect(),
         )
+    }
+
+    fn effective_last_versions(&self, last_versions_expansion: Option<String>) -> Vec<String> {
+        last_versions_expansion
+            .unwrap_or_else(|| self.multiversion_config.last_versions.join(","))
+            .split(',')
+            .map(|s| s.to_string())
+            .collect()
     }
 }
 
@@ -243,6 +253,39 @@ mod tests {
             .unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0], multiversion_generate_tasks[1]);
+    }
+
+    #[test]
+    fn test_multiversion_generate_tasks_last_patch_dropped_without_override() {
+        // Regression guard for BF-47402: last_patch is only generated when the filter set
+        // contains it (a variant-level `last_versions` override, or the global default once
+        // the series has a published release). With neither, it must be dropped exactly like
+        // any other old version, and must not be admitted specially.
+        let multiversion_generate_tasks = vec![
+            MultiversionGenerateTaskConfig {
+                suite_name: "suite_last_lts".to_string(),
+                old_version: "last_lts".to_string(),
+                bazel_target: None,
+            },
+            MultiversionGenerateTaskConfig {
+                suite_name: "suite_last_patch".to_string(),
+                old_version: "last_patch".to_string(),
+                bazel_target: None,
+            },
+        ];
+        let multiversion_service = MultiversionServiceImpl {
+            multiversion_config: MultiversionConfig {
+                last_versions: vec!["last_lts".to_string(), "last_continuous".to_string()],
+                requires_fcv_tag: "requires_fcv_71".to_string(),
+                requires_fcv_tag_lts: Some("requires_fcv_71".to_string()),
+                requires_fcv_tag_continuous: Some("requires_fcv_71".to_string()),
+            },
+        };
+        let filtered = multiversion_service
+            .filter_multiversion_generate_tasks(Some(multiversion_generate_tasks), None)
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].old_version, "last_lts");
     }
 
     #[test]

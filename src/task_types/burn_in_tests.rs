@@ -718,6 +718,10 @@ mod tests {
             })
         }
 
+        fn allowed_multiversion_versions(&self, _build_variant: &BuildVariant) -> Vec<String> {
+            Vec::new()
+        }
+
         fn determine_large_distro(
             &self,
             _generated_task: &dyn GeneratedSuite,
@@ -738,6 +742,9 @@ mod tests {
             _last_versions_expansion: Option<String>,
         ) -> Option<Vec<MultiversionGenerateTaskConfig>> {
             return multiversion_generate_tasks;
+        }
+        fn effective_last_versions(&self, _last_versions_expansion: Option<String>) -> Vec<String> {
+            Vec::new()
         }
     }
 

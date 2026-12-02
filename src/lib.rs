@@ -43,7 +43,9 @@ use shrub_rs::models::{
 use task_types::{
     burn_in_tests::{BurnInService, BurnInServiceImpl},
     fuzzer_tasks::{GenFuzzerService, GenFuzzerServiceImpl},
-    generated_suite::GeneratedSuite,
+    generated_suite::{
+        is_multiversion_sub_task, multiversion_old_version, GeneratedSubTask, GeneratedSuite,
+    },
     multiversion::MultiversionServiceImpl,
     resmoke_config_writer::{ResmokeConfigActor, ResmokeConfigActorService},
     resmoke_tasks::{GenResmokeConfig, GenResmokeTaskService, GenResmokeTaskServiceImpl},
@@ -914,6 +916,21 @@ impl GenerateTasksService for GenerateTasksServiceImpl {
             let mut gen_config = GeneratedConfig::new();
             let mut generating_tasks = vec![];
             let mut includes_multiversion_tasks = false;
+            // Multiversion sub-tasks are generated once per gen task (see the `seen_tasks`
+            // dedupe in `build_generated_tasks`), using the first build variant's context.
+            // Apply this variant's own `last_versions` policy when attaching them, so a
+            // variant-level override on one variant cannot leak its sub-tasks to others.
+            let allowed_multiversion_versions = self
+                .config_extraction_service
+                .allowed_multiversion_versions(build_variant);
+            let keep_sub_task = |sub_task: &GeneratedSubTask| {
+                if allowed_multiversion_versions.is_empty() {
+                    return true;
+                }
+                multiversion_old_version(sub_task).map_or(true, |version| {
+                    allowed_multiversion_versions.contains(&version)
+                })
+            };
             for task in &build_variant.tasks {
                 if task.name == BURN_IN_TAGS {
                     if self.gen_burn_in {
@@ -951,9 +968,10 @@ impl GenerateTasksService for GenerateTasksServiceImpl {
                         .determine_large_distro(generated_task.as_ref(), build_variant)?;
 
                     generating_tasks.push(&task.name);
-                    gen_config
-                        .display_tasks
-                        .push(generated_task.build_display_task());
+                    let display_task = generated_task.build_display_task_filtered(&keep_sub_task);
+                    if !display_task.execution_tasks.is_empty() {
+                        gen_config.display_tasks.push(display_task);
+                    }
 
                     // If a task is a multiversion task and it has dependencies overriden on the task
                     // reference of the build variant, add the MULTIVERSION_BINARY_SELECTION task to
@@ -978,13 +996,19 @@ impl GenerateTasksService for GenerateTasksServiceImpl {
                         task_ref_dependencies = None;
                     }
 
-                    if generated_task.is_multiversion() {
+                    if generated_task.sub_tasks().iter().any(|sub_task| {
+                        keep_sub_task(sub_task) && is_multiversion_sub_task(sub_task)
+                    }) {
                         includes_multiversion_tasks = true;
                     }
 
                     gen_config
                         .gen_task_specs
-                        .extend(generated_task.build_task_ref(large_distro, task_ref_dependencies));
+                        .extend(generated_task.build_task_ref_filtered(
+                            large_distro,
+                            task_ref_dependencies,
+                            &keep_sub_task,
+                        ));
                 }
             }
 
@@ -1534,6 +1558,9 @@ mod tests {
             _last_versions_expansion: Option<String>,
         ) -> Option<Vec<MultiversionGenerateTaskConfig>> {
             return multiversion_generate_tasks;
+        }
+        fn effective_last_versions(&self, _last_versions_expansion: Option<String>) -> Vec<String> {
+            Vec::new()
         }
     }
 

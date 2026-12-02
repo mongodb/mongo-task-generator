@@ -1279,6 +1279,9 @@ mod tests {
         ) -> Option<Vec<MultiversionGenerateTaskConfig>> {
             return multiversion_generate_tasks;
         }
+        fn effective_last_versions(&self, _last_versions_expansion: Option<String>) -> Vec<String> {
+            Vec::new()
+        }
     }
 
     fn build_mocked_service(

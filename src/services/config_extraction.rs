@@ -58,6 +58,13 @@ pub trait ConfigExtractionService: Sync + Send {
         platform: Option<String>,
     ) -> Result<ResmokeGenParams>;
 
+    /// Return the multiversion old-versions the given build variant permits.
+    ///
+    /// Multiversion sub-tasks are generated once per gen task and shared across build
+    /// variants, so per-variant policy (the `last_versions` expansion) must be applied when
+    /// the sub-tasks are attached to a variant.
+    fn allowed_multiversion_versions(&self, build_variant: &BuildVariant) -> Vec<String>;
+
     /// Determine large distro name if the given sub-tasks should run on it.
     ///
     /// By default, we won't specify a distro and they will just use the default for the build
@@ -372,6 +379,14 @@ impl ConfigExtractionService for ConfigExtractionServiceImpl {
         })
     }
 
+    fn allowed_multiversion_versions(&self, build_variant: &BuildVariant) -> Vec<String> {
+        let last_versions_expansion = self
+            .evg_config_utils
+            .lookup_build_variant_expansion(LAST_VERSIONS_EXPANSION, build_variant);
+        self.multiversion_service
+            .effective_last_versions(last_versions_expansion)
+    }
+
     /// Determine large distro name if the given sub-tasks should run on it.
     ///
     /// By default, we won't specify a distro and they will just use the default for the build
@@ -459,6 +474,9 @@ mod tests {
             _last_versions_expansion: Option<String>,
         ) -> Option<Vec<MultiversionGenerateTaskConfig>> {
             return multiversion_generate_tasks;
+        }
+        fn effective_last_versions(&self, _last_versions_expansion: Option<String>) -> Vec<String> {
+            Vec::new()
         }
     }
     fn build_mocked_config_extraction_service() -> ConfigExtractionServiceImpl {
