@@ -328,9 +328,38 @@ impl GeneratedConfig {
 /// Discover the tests of every resmoke-generated suite up front with batched resmoke
 /// invocations, seeding the test discovery cache.
 ///
-/// Multiversion-specific suite names are not known at this point; they are discovered
-/// lazily (and deduplicated by the cache) during generation.
+/// Multiversion-generate tasks never discover their base suite, only the per-old-version
+/// suites listed in their "initialize multiversion tasks" vars, so those are the names that
+/// get warmed for them. They are warmed in batches of their own: a suite that resmoke
+/// rejects fails its whole batch, and keeping them apart means such a failure can only
+/// send multiversion suites back to lazy discovery.
 fn prewarm_test_discovery(deps: &Dependencies) -> Result<()> {
+    let (mut suites, mut multiversion_suites) = suites_to_prewarm(deps);
+    suites.sort();
+    suites.dedup();
+    multiversion_suites.sort();
+    multiversion_suites.dedup();
+    multiversion_suites.retain(|suite| suites.binary_search(suite).is_err());
+
+    event!(
+        Level::INFO,
+        num_suites = suites.len(),
+        num_multiversion_suites = multiversion_suites.len(),
+        "Prewarming test discovery cache with batched discovery"
+    );
+    deps.test_discovery.prewarm(&suites)?;
+    if !multiversion_suites.is_empty() {
+        deps.test_discovery.prewarm(&multiversion_suites)?;
+    }
+    Ok(())
+}
+
+/// Collect the suites that generation will discover, split into the suites of regular
+/// generated tasks and the per-old-version suites of multiversion-generate tasks.
+///
+/// Suites are named the way generation looks them up: bazel-based suites by their bazel
+/// target, all others by suite name.
+fn suites_to_prewarm(deps: &Dependencies) -> (Vec<String>, Vec<String>) {
     let task_map = deps.evg_config_service.get_task_def_map();
     // When a target build variant is specified, only prewarm discovery for the suites that
     // variant runs, so batch discovery doesn't negate the iteration speedup.
@@ -341,58 +370,62 @@ fn prewarm_test_discovery(deps: &Dependencies) -> Result<()> {
             .map(|bv| bv.tasks.iter().map(|t| t.name.clone()).collect())
             .unwrap_or_default()
     });
-    let mut suites: Vec<String> = task_map
-        .values()
-        .filter(|task_def| {
-            if let Some(target_variant_tasks) = &target_variant_tasks {
-                if !target_variant_tasks.contains(&task_def.name) {
-                    return false;
-                }
-            }
 
-            // When a target task is specified, only prewarm discovery for that suite.
-            if let Some(target_task) = &deps.target_task {
-                if !task_name_matches(target_task, &task_def.name) {
-                    return false;
-                }
+    let mut suites = vec![];
+    let mut multiversion_suites = vec![];
+    for task_def in task_map.values() {
+        if let Some(target_variant_tasks) = &target_variant_tasks {
+            if !target_variant_tasks.contains(&task_def.name) {
+                continue;
             }
+        }
 
-            // Fuzzer tasks share the "generate resmoke tasks" function but their "suite"
-            // var names a fuzzer configuration, not a resmoke suite, and fuzzer
-            // generation never runs test discovery. Multiversion-generate tasks only
-            // ever discover their per-old-version suite names, which are not known
-            // here; their base suite name may not exist as a resmoke suite at all.
-            if !deps.evg_config_utils.is_task_generated(task_def)
-                || deps.evg_config_utils.is_task_fuzzer(task_def)
-                || matches!(
-                    task_def.name.as_str(),
-                    BURN_IN_TESTS | BURN_IN_TASKS | BURN_IN_TAGS
-                )
-            {
-                return false;
+        // When a target task is specified, only prewarm discovery for that suite.
+        if let Some(target_task) = &deps.target_task {
+            if !task_name_matches(target_task, &task_def.name) {
+                continue;
             }
-            let tags = deps.evg_config_utils.get_task_tags(task_def);
-            !tags.contains(MULTIVERSION) || tags.contains(NO_MULTIVERSION_GENERATE_TASKS)
-        })
-        .map(|task_def| {
+        }
+
+        // Fuzzer tasks share the "generate resmoke tasks" function but their "suite"
+        // var names a fuzzer configuration, not a resmoke suite, and fuzzer
+        // generation never runs test discovery.
+        if !deps.evg_config_utils.is_task_generated(task_def)
+            || deps.evg_config_utils.is_task_fuzzer(task_def)
+            || matches!(
+                task_def.name.as_str(),
+                BURN_IN_TESTS | BURN_IN_TASKS | BURN_IN_TAGS
+            )
+        {
+            continue;
+        }
+
+        let tags = deps.evg_config_utils.get_task_tags(task_def);
+        if tags.contains(MULTIVERSION) && !tags.contains(NO_MULTIVERSION_GENERATE_TASKS) {
+            // The base suite name of a multiversion-generate task may not exist as a
+            // resmoke suite at all. Every listed old version is warmed, including ones
+            // that no build variant ends up running; that only costs discovery time.
+            multiversion_suites.extend(
+                deps.evg_config_utils
+                    .get_multiversion_generate_tasks(task_def)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|mv_task| mv_task.bazel_target.unwrap_or(mv_task.suite_name)),
+            );
+        } else {
             // Bazel-based suites are discovered by their bazel target rather than the
             // resolved suite name.
-            deps.evg_config_utils
-                .get_gen_task_var(task_def, "suite")
-                .filter(|suite| suite.starts_with("//"))
-                .unwrap_or_else(|| deps.evg_config_utils.find_suite_name(task_def))
-                .to_string()
-        })
-        .collect();
-    suites.sort();
-    suites.dedup();
+            suites.push(
+                deps.evg_config_utils
+                    .get_gen_task_var(task_def, "suite")
+                    .filter(|suite| suite.starts_with("//"))
+                    .unwrap_or_else(|| deps.evg_config_utils.find_suite_name(task_def))
+                    .to_string(),
+            );
+        }
+    }
 
-    event!(
-        Level::INFO,
-        num_suites = suites.len(),
-        "Prewarming test discovery cache with batched discovery"
-    );
-    deps.test_discovery.prewarm(&suites)
+    (suites, multiversion_suites)
 }
 
 /// Remove the `depends_on` of tasks that every build variant reference overrides.
@@ -1303,8 +1336,11 @@ pub async fn build_s3_client() -> aws_sdk_s3::Client {
 
 #[cfg(test)]
 mod tests {
+    use maplit::hashmap;
     use rstest::rstest;
-    use shrub_rs::models::task::TaskDependency;
+    use shrub_rs::models::{
+        commands::fn_call_with_params, params::ParamValue, task::TaskDependency,
+    };
 
     use crate::{
         evergreen::evg_config_utils::MultiversionGenerateTaskConfig,
@@ -1925,6 +1961,193 @@ mod tests {
                 .unwrap()
                 .contains_key(&format!("{}-{}", BURN_IN_TASKS_PREFIX, "bv_name")),
             false
+        );
+    }
+
+    // tests for prewarm_test_discovery.
+    struct PrewarmConfigService {
+        tasks: Vec<EvgTask>,
+    }
+    impl EvgConfigService for PrewarmConfigService {
+        fn get_build_variant_map(&self) -> HashMap<String, &BuildVariant> {
+            HashMap::new()
+        }
+
+        fn get_task_def_map(&self) -> HashMap<String, EvgTask> {
+            self.tasks
+                .iter()
+                .map(|task| (task.name.clone(), task.clone()))
+                .collect()
+        }
+
+        fn sort_build_variants_by_required(&self) -> Vec<String> {
+            vec![]
+        }
+
+        fn get_module_dir(&self, _module_name: &str) -> Option<String> {
+            None
+        }
+    }
+
+    /// Records the suites of every `prewarm` call, in call order.
+    struct RecordingTestDiscovery {
+        prewarm_calls: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+    impl TestDiscovery for RecordingTestDiscovery {
+        fn discover_tests(&self, _suite_name: &str) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+
+        fn get_suite_config(
+            &self,
+            _suite_name: &str,
+        ) -> Result<crate::resmoke::resmoke_suite::ResmokeSuiteConfig> {
+            todo!()
+        }
+
+        fn get_multiversion_config(
+            &self,
+        ) -> Result<crate::resmoke::resmoke_proxy::MultiversionConfig> {
+            todo!()
+        }
+
+        fn prewarm(&self, suite_names: &[String]) -> Result<()> {
+            self.prewarm_calls
+                .lock()
+                .unwrap()
+                .push(suite_names.to_vec());
+            Ok(())
+        }
+    }
+
+    fn build_gen_task(
+        name: &str,
+        gen_vars: HashMap<String, ParamValue>,
+        multiversion_vars: Option<HashMap<String, ParamValue>>,
+        tags: &[&str],
+    ) -> EvgTask {
+        let mut commands = vec![];
+        if let Some(multiversion_vars) = multiversion_vars {
+            commands.push(fn_call_with_params(
+                "initialize multiversion tasks",
+                multiversion_vars,
+            ));
+        }
+        commands.push(fn_call_with_params("generate resmoke tasks", gen_vars));
+        EvgTask {
+            name: name.to_string(),
+            commands: Some(commands),
+            tags: Some(tags.iter().map(|tag| tag.to_string()).collect()),
+            ..Default::default()
+        }
+    }
+
+    fn run_prewarm(tasks: Vec<EvgTask>) -> Vec<Vec<String>> {
+        let prewarm_calls = Arc::new(Mutex::new(vec![]));
+        let mut deps = build_mocked_dependencies(build_mocked_burn_in_service(vec![]));
+        deps.evg_config_utils = Arc::new(EvgConfigUtilsImpl::new());
+        deps.evg_config_service = Arc::new(PrewarmConfigService { tasks });
+        deps.test_discovery = Arc::new(RecordingTestDiscovery {
+            prewarm_calls: prewarm_calls.clone(),
+        });
+
+        prewarm_test_discovery(&deps).unwrap();
+
+        let calls = prewarm_calls.lock().unwrap().clone();
+        calls
+    }
+
+    #[test]
+    fn test_prewarm_test_discovery_warms_multiversion_suites_in_their_own_batch() {
+        let calls = run_prewarm(vec![
+            build_gen_task("regular_b_gen", hashmap! {}, None, &[]),
+            build_gen_task(
+                "regular_a_gen",
+                hashmap! { "suite".to_string() => ParamValue::from("suite_a") },
+                None,
+                &[],
+            ),
+            build_gen_task(
+                "mv_gen",
+                hashmap! {},
+                Some(hashmap! {
+                    "mv_last_lts".to_string() => ParamValue::from("last_lts"),
+                    "mv_last_continuous".to_string() => ParamValue::from("last_continuous"),
+                }),
+                &["multiversion"],
+            ),
+            build_gen_task(
+                "mv_bazel_gen",
+                hashmap! {},
+                Some(hashmap! {
+                    "//suites:mv_bazel_last_lts".to_string() => ParamValue::from("last_lts"),
+                }),
+                &["multiversion"],
+            ),
+            // The suites of a multiversion fuzzer name fuzzer configurations; they are
+            // never discovered.
+            build_gen_task(
+                "mv_fuzzer_gen",
+                hashmap! { "is_jstestfuzz".to_string() => ParamValue::from("true") },
+                Some(hashmap! {
+                    "fuzzer_last_lts".to_string() => ParamValue::from("last_lts"),
+                }),
+                &["multiversion"],
+            ),
+            // A multiversion task that opts out of multiversion generation discovers its
+            // base suite like a regular task.
+            build_gen_task(
+                "mv_opt_out_gen",
+                hashmap! {},
+                Some(hashmap! {
+                    "ignored_last_lts".to_string() => ParamValue::from("last_lts"),
+                }),
+                &["multiversion", "no_multiversion_generate_tasks"],
+            ),
+        ]);
+
+        assert_eq!(
+            calls,
+            vec![
+                vec![
+                    "mv_opt_out".to_string(),
+                    "regular_b".to_string(),
+                    "suite_a".to_string(),
+                ],
+                vec![
+                    "//suites:mv_bazel_last_lts".to_string(),
+                    "mv_last_continuous".to_string(),
+                    "mv_last_lts".to_string(),
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn test_prewarm_test_discovery_without_multiversion_tasks_warms_once() {
+        let calls = run_prewarm(vec![build_gen_task("regular_gen", hashmap! {}, None, &[])]);
+
+        assert_eq!(calls, vec![vec!["regular".to_string()]]);
+    }
+
+    #[test]
+    fn test_prewarm_test_discovery_does_not_warm_a_suite_twice() {
+        let calls = run_prewarm(vec![
+            build_gen_task("shared_gen", hashmap! {}, None, &[]),
+            build_gen_task(
+                "mv_gen",
+                hashmap! {},
+                Some(hashmap! {
+                    "shared".to_string() => ParamValue::from("last_lts"),
+                    "mv_last_lts".to_string() => ParamValue::from("last_lts"),
+                }),
+                &["multiversion"],
+            ),
+        ]);
+
+        assert_eq!(
+            calls,
+            vec![vec!["shared".to_string()], vec!["mv_last_lts".to_string()]]
         );
     }
 }
