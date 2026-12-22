@@ -1,4 +1,7 @@
 # Changelog
+## 3.11.4 - 2026-12-22
+* Include multiversion suites in the batched test discovery prewarm (`--batch-test-discovery`) instead of discovering each one with its own resmoke invocation during generation.
+
 ## 3.11.3 - 2026-12-01
 * Attach multiversion sub-tasks per build variant: a variant-level `last_versions` override no longer leaks sub-tasks to other variants that share the same gen task.
 
