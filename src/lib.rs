@@ -347,11 +347,11 @@ fn prewarm_test_discovery(deps: &Dependencies) -> Result<()> {
         num_multiversion_suites = multiversion_suites.len(),
         "Prewarming test discovery cache with batched discovery"
     );
-    deps.test_discovery.prewarm(&suites)?;
+    let mut suite_groups = vec![suites];
     if !multiversion_suites.is_empty() {
-        deps.test_discovery.prewarm(&multiversion_suites)?;
+        suite_groups.push(multiversion_suites);
     }
-    Ok(())
+    deps.test_discovery.prewarm(&suite_groups)
 }
 
 /// Collect the suites that generation will discover, split into the suites of regular
@@ -1989,7 +1989,7 @@ mod tests {
         }
     }
 
-    /// Records the suites of every `prewarm` call, in call order.
+    /// Records every group of suites it was asked to prewarm, in order.
     struct RecordingTestDiscovery {
         prewarm_calls: Arc<Mutex<Vec<Vec<String>>>>,
     }
@@ -2011,11 +2011,11 @@ mod tests {
             todo!()
         }
 
-        fn prewarm(&self, suite_names: &[String]) -> Result<()> {
+        fn prewarm(&self, suite_groups: &[Vec<String>]) -> Result<()> {
             self.prewarm_calls
                 .lock()
                 .unwrap()
-                .push(suite_names.to_vec());
+                .extend(suite_groups.iter().cloned());
             Ok(())
         }
     }

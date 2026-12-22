@@ -1,7 +1,11 @@
 use std::{
     path::Path,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread,
     time::Instant,
 };
 
@@ -46,11 +50,43 @@ pub trait TestDiscovery: Send + Sync {
     /// Warm the given suites ahead of time so later `discover_tests` and `get_suite_config`
     /// calls are cheap, using batched resmoke invocations.
     ///
+    /// Each group of suites is batched on its own: a batch never mixes suites from two
+    /// groups, so a suite resmoke rejects can only fail batches of its own group.
+    ///
     /// Best-effort: implementations may ignore this, and failures should fall back to
     /// per-suite discovery rather than failing generation.
-    fn prewarm(&self, _suite_names: &[String]) -> Result<()> {
+    fn prewarm(&self, _suite_groups: &[Vec<String>]) -> Result<()> {
         Ok(())
     }
+}
+
+/// One batched resmoke invocation of a prewarm.
+enum PrewarmJob<'a> {
+    /// Discover the tests of a batch of suites.
+    TestDiscovery(&'a [String]),
+    /// Resolve the configuration of a batch of suites.
+    SuiteConfig(&'a [String]),
+}
+
+/// Run `work` on every item, several items at a time.
+///
+/// Items are started in order, by as many threads as the machine has cores and at least two:
+/// the work is expected to be waiting on a child process rather than computing.
+fn run_concurrently<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+    let workers = thread::available_parallelism()
+        .map_or(1, |cores| cores.get())
+        .max(2)
+        .min(items.len());
+    let next_item = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(item) = items.get(next_item.fetch_add(1, Ordering::Relaxed)) {
+                    work(item);
+                }
+            });
+        }
+    });
 }
 
 /// Implementation of `TestDiscovery` that queries details from resmoke.
@@ -212,100 +248,29 @@ impl TestDiscovery for ResmokeProxy {
     }
 
     /// Discover all the given suites with a small number of batched resmoke invocations
-    /// and seed the discovery cache with the results.
+    /// and seed the discovery and suite config caches with the results.
     ///
-    /// Requires resmoke's `test-discovery` to accept repeated `--suite` arguments. Any
-    /// batch that fails is skipped: its suites are discovered lazily one-by-one later.
-    fn prewarm(&self, suite_names: &[String]) -> Result<()> {
+    /// Requires resmoke's `test-discovery` and `suiteconfig` to accept repeated `--suite`
+    /// arguments. Any batch that fails is skipped: its suites are resolved lazily
+    /// one-by-one later.
+    fn prewarm(&self, suite_groups: &[Vec<String>]) -> Result<()> {
         const BATCH_SIZE: usize = 100;
 
-        for batch in suite_names.chunks(BATCH_SIZE) {
-            let start = Instant::now();
-            let output = match self.run_batch_test_discovery(batch) {
-                Ok(output) => output,
-                Err(err) => {
-                    error!(
-                        error = err.to_string(),
-                        suites = batch.join(","),
-                        "Batch test discovery failed; falling back to per-suite discovery"
-                    );
-                    continue;
-                }
-            };
+        let batches: Vec<&[String]> = suite_groups
+            .iter()
+            .flat_map(|group| group.chunks(BATCH_SIZE))
+            .collect();
+        // Discovery batches take the longest, so they are started first.
+        let jobs: Vec<PrewarmJob> = batches
+            .iter()
+            .map(|batch| PrewarmJob::TestDiscovery(batch))
+            .chain(batches.iter().map(|batch| PrewarmJob::SuiteConfig(batch)))
+            .collect();
 
-            // Documents are expected in request order. If any document is missing or
-            // fails to parse, discard the whole batch rather than risk seeding results
-            // under the wrong suite name; those suites are discovered lazily instead.
-            let parsed: Vec<TestDiscoveryOutput> = match serde_yaml::Deserializer::from_str(&output)
-                .map(TestDiscoveryOutput::deserialize)
-                .collect::<Result<_, _>>()
-            {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    error!(
-                        error = err.to_string(),
-                        suites = batch.join(","),
-                        "Failed to parse batch test discovery output; falling back to per-suite discovery"
-                    );
-                    continue;
-                }
-            };
-            if parsed.len() != batch.len() {
-                error!(
-                    expected = batch.len(),
-                    parsed = parsed.len(),
-                    "Batch test discovery output did not match request; falling back to per-suite discovery"
-                );
-                continue;
-            }
-
-            // Verify each document lines up with the suite we requested at that position.
-            // Resmoke echoes back the `--suite` value as `suite_name`, so a mismatch means
-            // the output is out of order; discard the whole batch and discover lazily.
-            if let Some((suite_name, doc)) = batch
-                .iter()
-                .zip(&parsed)
-                .find(|(suite_name, doc)| self.suite_arg(suite_name) != doc.suite_name)
-            {
-                error!(
-                    expected = self.suite_arg(suite_name),
-                    actual = doc.suite_name,
-                    "Batch test discovery returned suites out of order; falling back to per-suite discovery"
-                );
-                continue;
-            }
-
-            let mut seeded = 0;
-            for (suite_name, doc) in batch.iter().zip(parsed) {
-                let tests: Vec<String> = doc
-                    .tests
-                    .into_iter()
-                    .filter(|f| Path::new(f).exists())
-                    .collect();
-                let entry = {
-                    let mut cache = self
-                        .discovery_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    cache
-                        .entry(suite_name.to_string())
-                        .or_insert_with(|| Arc::new(Mutex::new(None)))
-                        .clone()
-                };
-                *entry.lock().unwrap_or_else(|e| e.into_inner()) = Some(tests);
-                seeded += 1;
-            }
-
-            event!(
-                Level::INFO,
-                batch_size = batch.len(),
-                seeded,
-                duration_ms = start.elapsed().as_millis() as u64,
-                "Batch resmoke test discovery finished"
-            );
-        }
-
-        self.prewarm_suite_configs(suite_names);
+        run_concurrently(&jobs, |job| match job {
+            PrewarmJob::TestDiscovery(batch) => self.prewarm_test_discovery_batch(batch),
+            PrewarmJob::SuiteConfig(batch) => self.prewarm_suite_config_batch(batch),
+        });
 
         Ok(())
     }
@@ -412,98 +377,183 @@ impl ResmokeProxy {
         run_command(&cmd)
     }
 
-    /// Discover the given suites' configs with batched `suiteconfig` invocations and seed
-    /// the suite config cache. Best-effort: any batch that fails to run, parse, or that
-    /// comes back out of order is skipped and those suites are resolved lazily later.
+    /// Discover one batch of suites with a single `test-discovery` invocation and seed the
+    /// discovery cache. Best-effort: a batch that fails to run, parse, or that comes back
+    /// out of order is skipped and its suites are discovered lazily later.
+    fn prewarm_test_discovery_batch(&self, batch: &[String]) {
+        let start = Instant::now();
+        let output = match self.run_batch_test_discovery(batch) {
+            Ok(output) => output,
+            Err(err) => {
+                error!(
+                    error = err.to_string(),
+                    suites = batch.join(","),
+                    "Batch test discovery failed; falling back to per-suite discovery"
+                );
+                return;
+            }
+        };
+
+        // Documents are expected in request order. If any document is missing or
+        // fails to parse, discard the whole batch rather than risk seeding results
+        // under the wrong suite name; those suites are discovered lazily instead.
+        let parsed: Vec<TestDiscoveryOutput> = match serde_yaml::Deserializer::from_str(&output)
+            .map(TestDiscoveryOutput::deserialize)
+            .collect::<Result<_, _>>()
+        {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                error!(
+                    error = err.to_string(),
+                    suites = batch.join(","),
+                    "Failed to parse batch test discovery output; falling back to per-suite discovery"
+                );
+                return;
+            }
+        };
+        if parsed.len() != batch.len() {
+            error!(
+                expected = batch.len(),
+                parsed = parsed.len(),
+                "Batch test discovery output did not match request; falling back to per-suite discovery"
+            );
+            return;
+        }
+
+        // Verify each document lines up with the suite we requested at that position.
+        // Resmoke echoes back the `--suite` value as `suite_name`, so a mismatch means
+        // the output is out of order; discard the whole batch and discover lazily.
+        if let Some((suite_name, doc)) = batch
+            .iter()
+            .zip(&parsed)
+            .find(|(suite_name, doc)| self.suite_arg(suite_name) != doc.suite_name)
+        {
+            error!(
+                expected = self.suite_arg(suite_name),
+                actual = doc.suite_name,
+                "Batch test discovery returned suites out of order; falling back to per-suite discovery"
+            );
+            return;
+        }
+
+        let mut seeded = 0;
+        for (suite_name, doc) in batch.iter().zip(parsed) {
+            let tests: Vec<String> = doc
+                .tests
+                .into_iter()
+                .filter(|f| Path::new(f).exists())
+                .collect();
+            let entry = {
+                let mut cache = self
+                    .discovery_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache
+                    .entry(suite_name.to_string())
+                    .or_insert_with(|| Arc::new(Mutex::new(None)))
+                    .clone()
+            };
+            *entry.lock().unwrap_or_else(|e| e.into_inner()) = Some(tests);
+            seeded += 1;
+        }
+
+        event!(
+            Level::INFO,
+            batch_size = batch.len(),
+            seeded,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "Batch resmoke test discovery finished"
+        );
+    }
+
+    /// Resolve one batch of suites' configs with a single `suiteconfig` invocation and seed
+    /// the suite config cache. Best-effort: a batch that fails to run, parse, or that comes
+    /// back out of order is skipped and its suites are resolved lazily later.
     ///
     /// Requires resmoke's `suiteconfig` to accept repeated `--suite` arguments and to emit
     /// a multi-document YAML stream (one `{suite_name, config}` document per suite) when more
     /// than one suite is requested.
-    fn prewarm_suite_configs(&self, suite_names: &[String]) {
-        const BATCH_SIZE: usize = 100;
-
-        for batch in suite_names.chunks(BATCH_SIZE) {
-            // A single suite yields the historical raw (unwrapped) config document, which
-            // does not carry a suite_name to validate against; skip warming a lone suite.
-            if batch.len() < 2 {
-                continue;
-            }
-
-            let start = Instant::now();
-            let output = match self.run_batch_suite_config(batch) {
-                Ok(output) => output,
-                Err(err) => {
-                    error!(
-                        error = err.to_string(),
-                        suites = batch.join(","),
-                        "Batch suiteconfig failed; falling back to per-suite suiteconfig"
-                    );
-                    continue;
-                }
-            };
-
-            let parsed: Vec<SuiteConfigOutput> = match serde_yaml::Deserializer::from_str(&output)
-                .map(SuiteConfigOutput::deserialize)
-                .collect::<Result<_, _>>()
-            {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    error!(
-                        error = err.to_string(),
-                        suites = batch.join(","),
-                        "Failed to parse batch suiteconfig output; falling back to per-suite suiteconfig"
-                    );
-                    continue;
-                }
-            };
-            if parsed.len() != batch.len() {
-                error!(
-                    expected = batch.len(),
-                    parsed = parsed.len(),
-                    "Batch suiteconfig output did not match request; falling back to per-suite suiteconfig"
-                );
-                continue;
-            }
-
-            // Verify each document lines up with the suite requested at that position; a
-            // mismatch means the output is out of order, so discard the whole batch.
-            if let Some((suite_name, doc)) = batch
-                .iter()
-                .zip(&parsed)
-                .find(|(suite_name, doc)| self.suite_arg(suite_name) != doc.suite_name)
-            {
-                error!(
-                    expected = self.suite_arg(suite_name),
-                    actual = doc.suite_name,
-                    "Batch suiteconfig returned suites out of order; falling back to per-suite suiteconfig"
-                );
-                continue;
-            }
-
-            let mut seeded = 0;
-            for (suite_name, doc) in batch.iter().zip(parsed) {
-                let entry = {
-                    let mut cache = self
-                        .suite_config_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    cache
-                        .entry(suite_name.to_string())
-                        .or_insert_with(|| Arc::new(Mutex::new(None)))
-                        .clone()
-                };
-                *entry.lock().unwrap_or_else(|e| e.into_inner()) = Some(doc.config);
-                seeded += 1;
-            }
-
-            event!(
-                Level::INFO,
-                batch_size = batch.len(),
-                seeded,
-                duration_ms = start.elapsed().as_millis() as u64,
-                "Batch resmoke suiteconfig finished"
-            );
+    fn prewarm_suite_config_batch(&self, batch: &[String]) {
+        // A single suite yields the historical raw (unwrapped) config document, which
+        // does not carry a suite_name to validate against; skip warming a lone suite.
+        if batch.len() < 2 {
+            return;
         }
+
+        let start = Instant::now();
+        let output = match self.run_batch_suite_config(batch) {
+            Ok(output) => output,
+            Err(err) => {
+                error!(
+                    error = err.to_string(),
+                    suites = batch.join(","),
+                    "Batch suiteconfig failed; falling back to per-suite suiteconfig"
+                );
+                return;
+            }
+        };
+
+        let parsed: Vec<SuiteConfigOutput> = match serde_yaml::Deserializer::from_str(&output)
+            .map(SuiteConfigOutput::deserialize)
+            .collect::<Result<_, _>>()
+        {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                error!(
+                    error = err.to_string(),
+                    suites = batch.join(","),
+                    "Failed to parse batch suiteconfig output; falling back to per-suite suiteconfig"
+                );
+                return;
+            }
+        };
+        if parsed.len() != batch.len() {
+            error!(
+                expected = batch.len(),
+                parsed = parsed.len(),
+                "Batch suiteconfig output did not match request; falling back to per-suite suiteconfig"
+            );
+            return;
+        }
+
+        // Verify each document lines up with the suite requested at that position; a
+        // mismatch means the output is out of order, so discard the whole batch.
+        if let Some((suite_name, doc)) = batch
+            .iter()
+            .zip(&parsed)
+            .find(|(suite_name, doc)| self.suite_arg(suite_name) != doc.suite_name)
+        {
+            error!(
+                expected = self.suite_arg(suite_name),
+                actual = doc.suite_name,
+                "Batch suiteconfig returned suites out of order; falling back to per-suite suiteconfig"
+            );
+            return;
+        }
+
+        let mut seeded = 0;
+        for (suite_name, doc) in batch.iter().zip(parsed) {
+            let entry = {
+                let mut cache = self
+                    .suite_config_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache
+                    .entry(suite_name.to_string())
+                    .or_insert_with(|| Arc::new(Mutex::new(None)))
+                    .clone()
+            };
+            *entry.lock().unwrap_or_else(|e| e.into_inner()) = Some(doc.config);
+            seeded += 1;
+        }
+
+        event!(
+            Level::INFO,
+            batch_size = batch.len(),
+            seeded,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "Batch resmoke suiteconfig finished"
+        );
     }
 
     /// Query resmoke for the list of tests in the given suite.
@@ -664,6 +714,78 @@ mod tests {
     // Uses `sh` and shell redirection, so restrict to Unix platforms.
     #[cfg(unix)]
     #[test]
+    fn test_prewarm_runs_its_batches_at_the_same_time() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "resmoke_proxy_prewarm_concurrent_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let counter_file = tmp_dir.join("calls.txt");
+        let script_file = tmp_dir.join("fake_resmoke.sh");
+        // Each invocation only answers once a second invocation has started, and gives up
+        // after five seconds. The discovery batch and the suiteconfig batch can therefore
+        // both succeed only if they are running at the same time.
+        std::fs::write(
+            &script_file,
+            format!(
+                concat!(
+                    "touch {dir}/started.$$\n",
+                    "if [ \"$1\" = 'test-discovery' ]; then echo called >> {counter}; fi\n",
+                    "tries=0\n",
+                    "while [ \"$(ls {dir} | grep -c '^started')\" -lt 2 ]; do\n",
+                    "  tries=$((tries + 1))\n",
+                    "  if [ \"$tries\" -gt 50 ]; then exit 1; fi\n",
+                    "  sleep 0.1\n",
+                    "done\n",
+                    "if [ \"$1\" = 'test-discovery' ]; then\n",
+                    "  echo 'suite_name: suite_a'\n",
+                    "  echo 'tests: [\"{existing}\"]'\n",
+                    "  echo '---'\n",
+                    "  echo 'suite_name: suite_b'\n",
+                    "  echo 'tests: []'\n",
+                    "else\n",
+                    "  echo 'suite_name: suite_a'\n",
+                    "  echo 'config: {{test_kind: js_test, selector: {{roots: []}}, executor: {{}}}}'\n",
+                    "  echo '---'\n",
+                    "  echo 'suite_name: suite_b'\n",
+                    "  echo 'config: {{test_kind: js_test, selector: {{roots: []}}, executor: {{}}}}'\n",
+                    "fi\n",
+                ),
+                dir = tmp_dir.display(),
+                counter = counter_file.display(),
+                existing = script_file.display(),
+            ),
+        )
+        .unwrap();
+        let proxy = ResmokeProxy::new(
+            &format!("sh {}", script_file.display()),
+            false,
+            false,
+            BazelConfigs::default(),
+        );
+
+        proxy
+            .prewarm(&[vec!["suite_a".to_string(), "suite_b".to_string()]])
+            .unwrap();
+
+        // Had the discovery batch run alone it would have given up, and this lookup would
+        // have had to run discovery again.
+        assert_eq!(
+            proxy.discover_tests("suite_a").unwrap(),
+            vec![script_file.to_str().unwrap().to_string()]
+        );
+        let calls = std::fs::read_to_string(&counter_file).unwrap();
+        assert_eq!(calls.lines().count(), 1);
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+    }
+
+    // Uses `sh` and shell redirection, so restrict to Unix platforms.
+    #[cfg(unix)]
+    #[test]
     fn test_prewarm_seeds_cache_from_batched_discovery() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "resmoke_proxy_prewarm_test_{}_{}",
@@ -713,7 +835,7 @@ mod tests {
         );
 
         proxy
-            .prewarm(&["suite_a".to_string(), "suite_b".to_string()])
+            .prewarm(&[vec!["suite_a".to_string(), "suite_b".to_string()]])
             .unwrap();
         assert_eq!(
             proxy.discover_tests("suite_a").unwrap(),
@@ -779,7 +901,7 @@ mod tests {
         );
 
         proxy
-            .prewarm(&["suite_a".to_string(), "suite_b".to_string()])
+            .prewarm(&[vec!["suite_a".to_string(), "suite_b".to_string()]])
             .unwrap();
         // Both suite configs should now be served from cache without new suiteconfig calls.
         proxy.get_suite_config("suite_a").unwrap();
