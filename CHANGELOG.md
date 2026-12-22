@@ -1,4 +1,7 @@
 # Changelog
+## 3.11.5 - 2026-12-22
+* Run the batched discovery prewarm (`--batch-test-discovery`) concurrently instead of one resmoke invocation at a time.
+
 ## 3.11.4 - 2026-12-22
 * Include multiversion suites in the batched test discovery prewarm (`--batch-test-discovery`) instead of discovering each one with its own resmoke invocation during generation.
 
