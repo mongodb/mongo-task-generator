@@ -1,4 +1,7 @@
 # Changelog
+## 3.11.6 - 2026-12-23
+* Generate as many sub-tasks as a task's `num_tasks` asks for. `--max-subtasks-per-task` now only limits sizes the generator computes itself.
+
 ## 3.11.5 - 2026-12-22
 * Run the batched discovery prewarm (`--batch-test-discovery`) concurrently instead of one resmoke invocation at a time.
 
