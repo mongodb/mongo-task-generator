@@ -112,7 +112,8 @@ Additionally, the 4 parameters here will impact how the task is generated.
   variable is set to `"true"`, certain tasks will use an even larger distro that can be defined with
   the `xlarge_distro_name` expansion in the build variant. When the `xlarge_distro_name` expansion
   is not defined, it will fallback to the defined `large_distro_name` expansion in the build variant
-* **num_tasks**: The number of generated sub-tasks to split into. (Default 5).
+* **num_tasks**: The number of generated sub-tasks to split into. (Default 5). A task that sets this
+  is not limited by `--max-subtasks-per-task`, which only applies to sizes the generator computes.
 
 **Note**: If a task has the `use_large_distro` value defined, but is added to a build variant
 without a `large_distro_name`, it will trigger a failure. This can be supported by using the
