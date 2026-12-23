@@ -450,6 +450,9 @@ impl GenResmokeTaskServiceImpl {
             .filter(|(_, history)| test_list.contains(&history.test_name))
             .fold(0.0, |init, (_, item)| init + item.average_runtime);
 
+        // `max_subtasks_per_task` only bounds the automatically computed size. A task that sets
+        // `num_tasks` gets the number it asked for.
+        let max_subtasks = self.subtask_limits.max_subtasks_per_task;
         let ideal_num_tasks = match params.num_tasks {
             Some(t) => t,
             None if build_variant
@@ -459,18 +462,21 @@ impl GenResmokeTaskServiceImpl {
                 .starts_with(REQUIRED_PREFIX)
                 && total_runtime > self.subtask_limits.large_required_task_runtime_threshold =>
             {
-                self.subtask_limits.default_subtasks_per_task
-                    + ((total_runtime - self.subtask_limits.large_required_task_runtime_threshold)
-                        / self.subtask_limits.test_runtime_per_required_subtask)
-                        as usize
+                let extra_subtasks = ((total_runtime
+                    - self.subtask_limits.large_required_task_runtime_threshold)
+                    / self.subtask_limits.test_runtime_per_required_subtask)
+                    as usize;
+                min(
+                    self.subtask_limits.default_subtasks_per_task + extra_subtasks,
+                    max_subtasks,
+                )
             }
-            None => self.subtask_limits.default_subtasks_per_task,
+            None => min(self.subtask_limits.default_subtasks_per_task, max_subtasks),
         };
 
         let num_tasks = *[
             ideal_num_tasks,
             test_list.len(),
-            self.subtask_limits.max_subtasks_per_task,
             num_sub_tasks_limit.unwrap_or(usize::MAX),
         ]
         .iter()
@@ -1352,6 +1358,65 @@ mod tests {
             hooks: vec![],
         }
     }
+
+    /// Split a required task of 40 one-hour tests, enough runtime to reach the automatic maximum.
+    fn count_sub_suites_of_large_required_task(
+        num_tasks: Option<usize>,
+        num_sub_tasks_limit: Option<usize>,
+    ) -> usize {
+        let test_list: Vec<String> = (0..40).map(|i| format!("test_{}.js", i)).collect();
+        let task_history = TaskRuntimeHistory {
+            task_name: "my task".to_string(),
+            test_map: (0..40)
+                .map(|i| {
+                    (
+                        format!("test_{}", i),
+                        build_mock_test_runtime(&format!("test_{}.js", i), 3600.0),
+                    )
+                })
+                .collect(),
+        };
+        let gen_resmoke_service = build_mocked_service(test_list, task_history.clone());
+
+        gen_resmoke_service
+            .split_task(
+                &ResmokeGenParams {
+                    num_tasks,
+                    ..Default::default()
+                },
+                &task_history,
+                None,
+                None,
+                &BuildVariant {
+                    display_name: Some(format!("{} build-variant", REQUIRED_PREFIX)),
+                    ..Default::default()
+                },
+                num_sub_tasks_limit,
+            )
+            .unwrap()
+            .len()
+    }
+
+    #[rstest]
+    // An explicit `num_tasks` is not limited by `max_subtasks_per_task` (10 here).
+    #[case(Some(30), None, 30)]
+    // There are never more sub-tasks than tests.
+    #[case(Some(50), None, 40)]
+    // `--max-subtasks` still limits every task.
+    #[case(Some(30), Some(2), 2)]
+    // Without `num_tasks`, the computed size stops at `max_subtasks_per_task`.
+    #[case(None, None, 10)]
+    fn test_split_task_max_subtasks_per_task_only_limits_computed_sizes(
+        #[case] num_tasks: Option<usize>,
+        #[case] num_sub_tasks_limit: Option<usize>,
+        #[case] expected: usize,
+    ) {
+        assert_eq!(
+            count_sub_suites_of_large_required_task(num_tasks, num_sub_tasks_limit),
+            expected
+        );
+    }
+
     #[test]
     fn test_split_task_should_split_tasks_by_runtime() {
         // In this test we will create 3 subtasks with 6 tests. The first sub task should contain

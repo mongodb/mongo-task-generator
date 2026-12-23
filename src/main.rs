@@ -137,7 +137,7 @@ struct Args {
     #[clap(long, default_value = DEFAULT_DEFAULT_SUBTASKS_PER_TASKS)]
     default_subtasks_per_task: usize,
 
-    // Maximum number of subtasks that can be generated for tasks
+    /// Maximum number of subtasks to generate for tasks that do not set `num_tasks`
     #[clap(long, default_value = DEFAULT_MAX_SUBTASKS_PER_TASK)]
     max_subtasks_per_task: usize,
 

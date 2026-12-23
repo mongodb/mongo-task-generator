@@ -177,7 +177,7 @@ pub struct SubtaskLimits {
     // Default number of subtasks that should be generated for tasks
     pub default_subtasks_per_task: usize,
 
-    // Maximum number of subtasks that can be generated for tasks
+    // Maximum number of subtasks to generate for tasks that do not set `num_tasks`
     pub max_subtasks_per_task: usize,
 }
 
